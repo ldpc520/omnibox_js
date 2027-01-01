@@ -1,6 +1,6 @@
 // @name 凡客TV
 // @description fktv.me 凡客影视采集源：首页、分类筛选、搜索、详情、播放（AES-128-ECB /ysapi 接口）
-// @version 1.0.2
+// @version 1.0.4
 // @downloadURL https://github.com/ldpc520/omnibox_js/raw/main/影视/凡客TV.js
 // @indexs: 1
 
@@ -153,6 +153,10 @@ function defaultHeaders(extra = {}) {
 /** OmniBox.request 不自动跟随 3xx，这里手动跟随最多 4 跳；网络抖动时重试 1 次 */
 async function fetchText(url, options = {}) {
     const headers = defaultHeaders(options.headers || {});
+    // Cloudflare 静态 HTML 走 gzip 可将宿主机首页请求 9s -> 2.3s；/ysapi POST 带该头反而变慢，故仅限 GET
+    if (String(options.method || "GET").toUpperCase() === "GET" && !headers["Accept-Encoding"]) {
+        headers["Accept-Encoding"] = "gzip";
+    }
     const timeout = options.timeout || 30000;
     let lastError;
     for (let attempt = 0; attempt < 2; attempt += 1) {
