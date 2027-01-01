@@ -263,3 +263,20 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 - 卡片解析：`parseCards()` 通用匹配 `<a href="/detail/{id}.html" class="v-item|search-result-item|carousel-item">`，封面取非占位的 `data-original`，标题过滤 `display:none` 的 SEO 隐藏标题，备注取 `v-item-bottom` / `carousel-item-tags`。
 - 实现文件：`C:/Users/Administrator/Desktop/work/dushe1.js`（v1.0.1，`// @indexs: 1`），线上源「毒舌电影」id `2138902444820664320`（isActive=1、isSearchable=1、isHomeNav=0）。
 - 生产实测：home 5 分类/60 条、category 第 2 页 18 条、search「甄嬛传」total 90/pagecount 5/18 条、detail 8 线路首线 79 集、play m3u8 200（12544 字节）+ 首分片 200（1216736 字节）。
+---
+
+## 11. 案例附录：4kcz.com 厂长资源（WordPress 自定义主题 + 雷池 TLS 指纹拦截）
+
+- 站点：WordPress 自定义主题（mibt），雷池 SafeLine WAF。首页/分类：`/`、`/{slug}`、`/{slug}/page/N`（25 条/页，末页号取 `.pagenavi_txt`）；搜索：`/nimasile?q=&f=_all&p=N`（20 条/页，总数取「搜索结果：N 条」）；详情：`/movie/{id}.html`（`.moviedteail_list` 详情 + `.paly_list_btn` 选集，playId 为 base64）；播放：`/v_play/{playId}.html` → iframe `py.php?code=cs&if=1&url=...` → 页内 `const mysvg='...'` 即真实直链。
+
+- **雷池按 TLS 指纹（JA3）拦截 Node/Go 默认客户端（本案例核心，通用解可整体复用）**：OmniBox.request、Node fetch、改 okhttp UA 全部 403 静态拦截页（无 JS 挑战，FlareSolverr 无效），curl 因 TLS 指纹同样被拦。**解法**：`require("https")` 直连 + Chrome 密码套件串（`TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:...`）+ `ALPNProtocols:["http/1.1"]`（强制 h2 会报帧解析错）+ `servername`，生产实测 200；失败自动回退 OmniBox.request 兜底。**判"拦 IP 还是拦指纹"**：同一出口 IP 下换客户端/密码套件对比——全 403 是 IP 信誉拦截（只能换出口），仅默认客户端 403 是 JA3（可指纹伪装穿透）。
+
+- **部署链路先问清再下结论**：本实例走 FRP 内网穿透（阿里云只是入口），脚本出站请求实际走家庭宽带出口。曾据"阿里云 IP"误判为机房 IP 被拦，实际是 NAS 上 Node 默认 TLS 指纹被雷池拦——排查网络问题时先确认流量的真实出口路径。
+
+- **不要按文件名/域名判定广告占位源（本次最大误判）**：`bytetos.com` + `name=bgm.mp4` 是正常真片（CDN 存储文件名而已）；站点播放前几秒广告来自 artplayerads.js 前贴插件，与源地址无关。判定片源真伪的唯一可靠方法：**按 mp4 box 结构遍历 moov→mvhd 解析真实时长**，与站点播放器显示时长一致即真片（心诉 2743s=45:43、我们生活在南京 3017s≈50min）。v1.0.0 曾按文件名误杀此类真源，v1.0.2 已移除。
+
+- **裸 `.ts` 单文件网页端必绿屏（宿主限制，非脚本问题）**：OmniBox 内置播放器只有 artplayer+hls.js、无 mpegts.js，浏览器 `<video>` 原生不支持 MPEG-TS；m3u8（含 PNG 伪装 TS 分片——PNG 头 112 字节小于 hls.js 940 字节同步扫描窗口，实测 `syncOffset=120` 能穿透）反而能播。脚本侧无流改写能力（SDK 无托管 m3u8 接口），只能提示换线；TVBox/exo/ijk 客户端可直接播 .ts。
+
+- 实现文件：`C:/Users/Administrator/Desktop/work/4kcz.js`（v1.0.2，`// @indexs: 1`），线上源「厂长资源」id `2138968055974203392`（isActive=1、isSearchable=1、isHomeNav=0），仓库 `ldpc520/omnibox_js` 的 `影视/4kcz.js`。
+
+- 生产实测：home 18 分类/48 条、category 美剧 p1/p2 各 25 条 pagecount=38、search「甄嬛传」3 条、detail 11166 共 76 集、play OBS mp4 直链 GET/Range 206（约 7.5MB/s）；心诉/度华年经时长解析验证均为真片源，用户实播通过。
