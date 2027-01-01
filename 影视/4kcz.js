@@ -1,7 +1,6 @@
 // @name 厂长资源
-// @description 4kcz.com 厂长资源影视采集源：首页、分类筛选、搜索、详情、播放直链解析（WordPress 自定义主题）
-// @version 1.0.0
-// @downloadURL https://github.com/ldpc520/omnibox_js/raw/main/影视/4kcz.js
+// @version 1.0.1
+// @downloadURL 4kcz.js
 // @indexs: 1
 // @push 0
 
@@ -87,12 +86,57 @@ async function cacheSet(key, value, ttlSec) {
     memoryCache.set(key, { value, expire: Date.now() + ttlSec * 1000 });
 }
 
-/** 手动跟随 3xx（OmniBox.request 不会自动跳转），最多 4 跳 */
+/**
+ * WAF 绕过：雷池按 TLS 指纹(JA3)拦截（2027-01-01 生产实测：默认 Node/Go 指纹 403，
+ * Chrome 密码套件 + ALPN http/1.1 → 200），故直接用 https 核心模块伪装 Chrome 指纹，
+ * 不走 OmniBox.request。失败时回退 OmniBox.request 兜底。
+ */
+const tlsHttps = require("https");
+const tlsHttp = require("http");
+const CHROME_CIPHERS = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305";
+
+function tlsGet(url, headers, timeoutMs = 25000) {
+    return new Promise((resolve, reject) => {
+        let u;
+        try { u = new URL(url); } catch (e) { return reject(new Error("非法 URL: " + url)); }
+        const mod = u.protocol === "http:" ? tlsHttp : tlsHttps;
+        const req = mod.get(u.toString(), {
+            headers,
+            servername: u.hostname,
+            ciphers: CHROME_CIPHERS,
+            minVersion: "TLSv1.2",
+            ALPNProtocols: ["http/1.1"],
+        }, (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => resolve({
+                statusCode: res.statusCode,
+                headers: res.headers || {},
+                body: Buffer.concat(chunks).toString("utf8"),
+            }));
+        });
+        req.on("error", (e) => reject(new Error(String(e.message || e) + " [" + url.slice(0, 80) + "]")));
+        req.setTimeout(timeoutMs, () => req.destroy(new Error("请求超时 " + timeoutMs + "ms: " + url)));
+    });
+}
+
+async function omniGet(url, headers) {
+    const res = await OmniBox.request(url, { method: "GET", headers });
+    return { statusCode: Number(res.statusCode || 0), headers: res.headers || {}, body: res.body || "" };
+}
+
+/** 手动跟随 3xx，最多 4 跳；优先 Chrome 指纹直连，失败回退 OmniBox.request */
 async function fetchText(url, extraHeaders = {}, maxRedirect = 4) {
     const headers = Object.assign({}, BASE_HEADERS, extraHeaders);
     let current = url;
     for (let hop = 0; hop <= maxRedirect; hop++) {
-        const res = await OmniBox.request(current, { method: "GET", headers });
+        let res;
+        try {
+            res = await tlsGet(current, headers);
+        } catch (e) {
+            log("warn", `[net] 指纹直连失败回退 SDK: ${e.message}`);
+            res = await omniGet(current, headers);
+        }
         const code = Number(res.statusCode || 0);
         if ([301, 302, 303, 307, 308].includes(code) && res.headers && res.headers.location && hop < maxRedirect) {
             const loc = res.headers.location;
