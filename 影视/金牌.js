@@ -1,6 +1,6 @@
 // @name 金牌影院
 // @description 金牌影院(jiabaide.cn)影视源：支持首页、分类筛选、搜索、详情、播放解析
-// @version 1.0.0
+// @version 1.0.1
 // @downloadURL https://github.com/Silent1566/OmniBox-Spider/raw/refs/heads/main/影视/采集/jiabaide.js
 // @indexs: 1
 
@@ -14,6 +14,12 @@ const SIGN_KEY = "cb808529bae6b6be45ecfab29a4889bc";
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const PAGE_SIZE = 48;
 const SEARCH_PAGE_SIZE = 20;
+
+// 播放地址改造：上游 m3u8 的 auth_key 只对「请求 episode/url 的 IP」（即 OmniBox 服务器出口 IP）有效，
+// TVBox 等直连客户端自己拉会 403。改为返回 OmniBox 自带反代地址，由服务端代拉（m3u8 内分片也会被重写）。
+const PROXY_PATH = "/api/spider-source/proxy-play";
+const PROXY_BASE = (process.env.JIABAIDE_PROXY_BASE || "").replace(/\/+$/, "");
+const DIRECT_PLAY = process.env.JIABAIDE_DIRECT_PLAY === "1";
 
 const CLASS_LIST = [
     { type_id: "1", type_name: "电影" },
@@ -537,6 +543,22 @@ function parsePlayId(raw) {
     return { vodId: nums[0] || "", nid: "" };
 }
 
+/**
+ * 把上游播放地址改写为 OmniBox 服务端反代地址：
+ * {baseURL}/api/spider-source/proxy-play?url=<encoded>
+ * baseURL 取自 context.baseURL（宿主注入，形如 http://host:port），缺省时用 JIABAIDE_PROXY_BASE；
+ * 置 JIABAIDE_DIRECT_PLAY=1 可关闭改写（本地直跑/同 IP 调试时用）。
+ */
+function toProxyPlayUrl(url, context) {
+    const text = String(url || "");
+    if (DIRECT_PLAY || !text) return text;
+    if (text.includes(PROXY_PATH)) return text;
+    const fromCtx = context && context.baseURL ? String(context.baseURL) : "";
+    const base = (fromCtx || PROXY_BASE).replace(/\/+$/, "");
+    if (!base) return text;
+    return `${base}${PROXY_PATH}?url=${encodeURIComponent(text)}`;
+}
+
 async function play(params, context) {
     const flag = params.flag || "play";
     const header = {
@@ -569,11 +591,11 @@ async function play(params, context) {
             .sort((a, b) => (Number(b.resolution) || 0) - (Number(a.resolution) || 0))
             .map((x) => ({
                 name: x.resolutionName ? `${x.resolutionName} ${x.resolution}P` : `${x.resolution}P`,
-                url: String(x.url),
+                url: toProxyPlayUrl(String(x.url), context),
             }));
 
         if (!urls.length) throw new Error("播放接口未返回可用地址");
-        logInfo(`[play] 解析成功: 清晰度=${urls.length}, 首个=${urls[0].name}`);
+        logInfo(`[play] 解析成功: 清晰度=${urls.length}, 首个=${urls[0].name}, 反代=${!DIRECT_PLAY && urls[0].url.includes(PROXY_PATH)}`);
         return { urls, flag, header, parse: 0 };
     } catch (e) {
         logError(`[play] 失败: ${e.message}`);
