@@ -1,5 +1,5 @@
 // @name 厂长资源
-// @version 1.0.1
+// @version 1.0.2
 // @downloadURL 4kcz.js
 // @indexs: 1
 // @push 0
@@ -461,11 +461,9 @@ async function play(params, context) {
             log("warn", "[play] 播放器页未解析出播放直链");
             return empty;
         }
-        // 站点部分条目尚未补源，播放器返回固定广告占位片
-        if (/bytetos\.com/i.test(playUrl) || /bgm\.mp4/i.test(playUrl)) {
-            log("warn", "[play] 该条目为广告占位源，暂无可播直链");
-            return empty;
-        }
+        // 注意：站点片源常见 bytetos.com 且 CDN 文件名为 bgm.mp4，实测为真片源
+        // （心诉/我们生活在南京等 mp4 时长与正片一致）；"播放前几秒广告"是站点
+        // 播放器插件 artplayerads.js 的前贴广告，与源地址无关，不要过滤。
         // §4.1 实测：OBS 签名直链不绑定服务器 IP，TVBox 直连 206，不套 proxy-play
         log("info", `[play] 直链=${playUrl.slice(0, 120)}`);
         return { urls: [{ name: "默认", url: playUrl }], flag, header: {}, parse: 0 };
