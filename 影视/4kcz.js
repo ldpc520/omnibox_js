@@ -1,6 +1,7 @@
 // @name 厂长资源
+// @description 4kcz.com 厂长资源影视采集源：首页、分类筛选、搜索、详情、播放直链解析（WordPress 自定义主题）
 // @version 1.0.2
-// @downloadURL 4kcz.js
+// @downloadURL https://github.com/ldpc520/omnibox_js/raw/main/影视/4kcz.js
 // @indexs: 1
 // @push 0
 
