@@ -1,8 +1,8 @@
 # OmniBox 爬虫脚本开发规范（长期遵守）
 
 > 适用：为 OmniBox 编写 / 维护 `type=js` 的影视爬虫脚本（omnibox_sdk + spider_runner）。
-> 来源：2027-01-01 为 4kvms.net 开发脚本的实战结论，含对生产实例 `8.138.169.14:10006` 的实测。
-> 配套：官方脚本规范仓库 `OmniBox-Spider-Skills/`（本工作区已 clone）。
+> 来源：2027-01-01 ~ 2027-01-02 各站点脚本开发与生产实测（4kvms / jiabaide / dushe1 / 4kcz / bttwo / 凡客TV / 西瓜影院）。
+> 配套：官方脚本规范仓库 `OmniBox-Spider-Skills/`（本工作区已 clone）；脚本与规范镜像仓库 `ldpc520/omnibox_js`（本规范位于仓库根目录 `OmniBox爬虫开发规范.md`）。
 
 ---
 
@@ -150,6 +150,24 @@ function toProxyPlayUrl(url, context) {
 
 **验收**：改写后重跑 §5.3，并用本机以 `okhttp/3.15`、无 Referer 拉反代 m3u8 和其中首分片，两者都 200 才算通过。
 
+### 4.2 请求层加固、缓存上限与宿主参数边界（2027-01-02 西瓜影院实测）
+
+**运行时能力（实例 `8.138.169.14:10006` 探针实测）**：`setTimeout / clearTimeout / setInterval / Promise / AbortController / fetch / URL / URLSearchParams / TextEncoder / Buffer / process.env` 均可用；`require` 可加载 `crypto`、`https`、`http`、`fs`、`path`、`zlib`、`querystring`、`url` 及 `node:` 前缀。因此脚本可显式 `const NODE_HTTP = { http: require("http"), https: require("https") }`（try/catch 包一层，失败回退 `OmniBox.request`）。
+
+**`OmniBox.request` 偶发长挂起 / 被断开**：实测同一实例上个别请求等 7~85 秒仍无响应，甚至 0.3 秒级的请求直接 `RemoteDisconnected` / `Empty reply`。改用 Node 原生 `http/https` 并显式设 `timeout`（建议 12s）后稳定；`rawRequestOnce()` 内 `req.on("timeout", () => req.destroy(new Error(...)))` 必须写，否则超时形同虚设。
+
+**硬规则：请求一律带 `Connection: close`。** 运行时 http 全局 Agent 默认 keep-alive，复用到已被 Cloudflare 静默关闭的空闲连接会偶发挂起；在 `rawRequestOnce` 里对未显式指定 Connection 的请求统一补 `headers.Connection = "close"`。
+
+**重试策略**：`httpRequest()` 只对网络错误 / 超时重试 1 次（退避 `400 + attempt * 400` ms），非 2xx 交给上层按状态处理；`fetchText()` 手动跟随 3xx（≤4 跳）并透传 `Set-Cookie`；只有 GET 且 `ttl > 0` 才走内存 `Map` + `OmniBox.getCache/setCache`。
+
+**SDK 缓存单条 value 上限约 512KB**：MacCMS 的 `ac=detail&pg=1` 原始响应 490~520KB，直接缓存会被截断。做法：**缓存"过滤后的卡片列表 JSON"而不是原始响应**（本项目首页 3 页合并过滤后仅 34 条，`bzzdyy:home:v1` 缓存 300s，冷启动 14.9s → 命中 0.31s）。
+
+**`execute` 的 `params` 必须是对象**：直接 HTTP 调接口时传 JSON 字符串会被宿主 Go 层以 400 拒绝（`json: cannot unmarshal string into Go struct field .params of type map[string]interface {}`），这是宿主校验、不是脚本问题；脚本自身仍按 §3 做字符串容错。
+
+**`play` 的入参字段是 `playId` + `flag`，不是 `id`**：传 `{"id": "..."}` 会得到 `{urls: []}`（`playId` 为空被判非法）。验收时必须用 `detail` 返回的 `episodes[].playId` 原值，不能自己猜。
+
+**分类按"可播率"精简**：MacCMS 的 `class` 常列出几十个分类，其中综艺 / 短剧 / B站等分类几乎全是官方平台外链，过滤后为空。按各分类前 3 页"可播条数"实测后只保留可播率高的分类（案例：47 类 → 5 类，见 §14）。
+
 ---
 
 ## 5. 测试与验收流程（每次交付必须走完）
@@ -176,6 +194,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
   "http://<host>/api/spider-source/<id>/execute"
 ```
 五个方法逐一点过，确认 home 有 class/list、search 有结果、category 有分页、detail 有 play_sources、play 有 m3u8 url；再按 §4.1 判定 m3u8/首分片能否本地直连，必要时套反代并复测。
+
+**上游解析限流要会区分**：依赖第三方解析服务的源，短时间高频调用（约 1 分钟 8 次 `play`）会被解析服务临时拒绝，`play` 按设计返回空 `urls`；间隔 1~2 分钟复测即恢复。回归脚本对单次失败应自动重试一次，并记录"重试后是否成功"，不要把上游限流误判成脚本 bug；也不要在 `play` 内做无脑重试加重限流。
 
 ### 5.4 上传后复查 flags
 上传脚本后必须 `GET /api/spider-source/<id>` 复查 `isActive` / `isHomeNav` / `isSearchable` / `isPush`；再查可搜索源列表：
@@ -280,3 +300,40 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
 - 实现文件：`C:/Users/Administrator/Desktop/work/4kcz.js`（v1.0.2，`// @indexs: 1`），线上源「厂长资源」id `2138968055974203392`（isActive=1、isSearchable=1、isHomeNav=0），仓库 `ldpc520/omnibox_js` 的 `影视/4kcz.js`。
 
 - 生产实测：home 18 分类/48 条、category 美剧 p1/p2 各 25 条 pagecount=38、search「甄嬛传」3 条、detail 11166 共 76 集、play OBS mp4 直链 GET/Range 206（约 7.5MB/s）；心诉/度华年经时长解析验证均为真片源，用户实播通过。
+
+## 12. 案例附录：bttwo.life 两个BT影视（nbmovie 同套签名 + 站点搜索故障走本地全站索引 + 播放反代）
+
+- 站点：自定义 HTML 前台（Tailwind，非 MacCMS），免登录。卡片为 `div.relative.group.movie-card[data-vod-id]`（slug 为字母数字），封面被百度图片代理包装（`gimg0.baidu.com/gimg...&src=`），解析时必须取 `src=` 解出真实直链；首页 `/` 按区块（今天热播 / 最近更新 / 最新上架 / 近期热播剧 / 本季跟播新番 / vip影片）切段取卡片。分类 4 个：`1` 电影 / `2` 电视剧 / `3` 动漫 / `4` 综艺。
+- 分类：`/filter?classify=1..4&areas=&types=&years=&page=N`（30 条/页）；分页取页面文案「第 1 页 / 共 126 页，共 3771 个结果」。`areas/types/years` 传递的都是**站点数字 ID 而非文本**（如地区 `7`=中国、`52`=中国大陆；年份 `1`=2026、`3`=2025），脚本内置了从 `/filter` 页面提取的枚举表。
+- 搜索（本站最大坑）：站点 `/search?q=` 与 `/api/search` 对所有关键词恒返回 0 条（2027-01-02 多组片名实测，后端故障）。脚本先试站点搜索，0 条则走**本地全站片库索引**：抓 `/filter?page=1..193`（约 5765 条）按片名匹配；每 10 页（300 条）一块写缓存、可断点续抓；并发 2 + 每通道间隔 180ms（站点有限流，遇 429/403/503 冷却 60s）；索引缓存 12h；单次 `search` 最多花 60s 补抓（边抓边返回已抓部分，首次搜索可能不全，后续搜索补齐）；匹配为空白分词全词包含，排序 完全相等 > 前缀 > 包含，返回最多 100 条、`pagecount=1`。站点搜索恢复后自动优先走站点。可用环境变量调参：`BTTWO_IDX_CONC` / `BTTWO_IDX_GAP` / `BTTWO_IDX_BUDGET`。
+- 详情：`/play/{slug}`；取 `og:title` / `og:image`，信息表格按 `col-span-1 text-gray-500` 标签取值（导演 / 主演 / 地区 / 类型 / 上映 / 年份），简介取「剧情简介」后的 `<p>`。选集从 `handleEpisodeClick($el.getAttribute('href'),'dataid',line,ep)` 提取，`playId = "{dataid}|{选集页slug}"`（每集的选集页 slug 不同，不是详情页 slug）；多线路按 `line` 分组，单线路命名「默认线路」。
+- 播放（与 4kvms 同一套 nbmovie WASM 签名，纯 JS 实现）：`/video/play?p={dataid}&v={slug}&q=1080&s={s}&t={t}&k={k}`；`s = HMAC-SHA256(key=slug, msg="{dataid}:{t}:{slug}")` hex 前 32 位，`t = Date.now()`，`k = base64(userlink 逐字符 XOR 循环密钥 "nbmovie2024secretkey")`。**userlink 在详情页的 `userlink:'...'` 中实时签发，必须每次 play 实时抓、严禁缓存**。返回 `data.quality_urls[]`，过滤 `mtype === "m3u8" && !locked` 后按 `bitrate` 降序取最高（1080p）。
+- 播放地址绑定服务器出口 IP：`/video/play` 返回的 m3u8 只认调用方 IP，客户端/TVBox 直拉 404；已按 §4.1 统一改写为 `{context.baseURL}/api/spider-source/proxy-play?url=...`，反代后 m3u8 200、分片 206；`BTTWO_DIRECT_PLAY=1` 可回滚直连，`BTTWO_PROXY_BASE` 兜底 base。
+- 实现文件：仓库 `ldpc520/omnibox_js` 的 `影视/bttwo.js`（v1.1.0，`// @indexs: 1`），线上源「两个BT影视」id `2139224738210254848`（isActive=1、isSearchable=1、isHomeNav=0）。注意：线上源 remark 仍是「bttwo.life 采集源 v1.0.0」，与脚本 v1.1.0 不一致，下次保存时顺手同步。
+- 生产实测（2027-01-02，实例 `ibox.ldpc.eu.cc:9528`）：home 4 分类 / 60 条；category（电影 p1）30 条、pagecount=126、total=3771；search「甄嬛传」1 条（《甄嬛传: 第1季》）；detail「吞噬星空」1 线路 256 集。play 在该实例 `execute` 返回空 `urls`（待排查实例侧出网/请求环境）；同一 `playId` 用本地 mock 跑脚本可正常返回 1080p m3u8 并改写为 proxy-play 地址，沙盒直调 `/video/play` 也返回 200 且 `locked:false`，脚本签名与逻辑正常。
+
+## 13. 案例附录：fktv.me 凡客TV（Next.js RSC + AES-128-ECB 加密 /ysapi + path 型分类）
+
+- 站点：Next.js App Router 前台，页面数据在 `self.__next_f.push` 的 RSC 分片里，**HTML 里没有现成卡片**：需先拼接 RSC 文本，再截取平衡括号的 JSON 对象。列表取 `"item":{...}`，以及 `"canonical_path":"/movie/..."` 前最近的 `{...}`；真实封面在 `img_x_source`（HTML 里是占位图）；详情取 `"data":{...}` 且含 `links` 数组的那个对象。
+- 分类（path 型，非 query）：`/category/{type_id}/{type_name}/year/{year}/language/{lang}/position/{position}/order/{hot|ranking}/page/{N}`；`type_id`：`6` 电影(movie) / `5` 电视剧(tv) / `7` 动漫(comic) / `4` 综艺(zy) / `9` 短剧(short_tv) / `8` 纪录片(jlp) / `11` 电影解说(js)；32 条/页；total 取「共有 N 个筛选结果」，`pagecount = ceil(total / 32)`；`language` 为数字 `1` 国语 … `8` 其他语，`order` 只认 `hot` / `ranking`。
+- 搜索：`/channel?keywords={kw}&page=N`（RSC 同款解析，120s 缓存）。
+- 详情：`/movie/{id}/{slug}`；`links` 里只取 `fee == 0` 的免费集；线路名取 `play_links[].name`；`playId = "{videoId}|{linkId}|{lineIdx}"`（`lineIdx` 即 `play_links` 下标）。
+- 播放：`POST /ysapi/movie/detail`，body 明文为 `{deviceId, token:"", domain, referer:"", user_agent, shareCode:"", channel:"", ip:"", data:{id, link_id, is_simple:"y"}}`，**AES-128-ECB（PKCS7）+ base64** 后以 `Content-Type: application/octet-stream` 发送；请求头必须带 `version: 1.0`、`deviceType: pc`、`time: "YYYY-MM-DD HH:mm:ss"`、`Origin`、`Referer`；响应同样 AES-128-ECB + base64，解密后 `status === "y"` 取 `data`。密钥默认 `9ed1a661a6ab787a`（`FKTV_API_KEY` 可覆盖）。播放地址取 `play_links[lineIdx].m3u8_url`，兜底 `playback_v2.video_lines[].h264`。
+- 播放地址无 IP 绑定、无 Referer 校验：返回 `https://fktv.me/ysapi/m3u8/p/xxx.m3u8`，按 §4.1 实测**不套反代**（okhttp UA 无 Referer 直拉 m3u8 200，首分片 200，约 1.7MB）。
+- 网络细节：`OmniBox.request` 不跟随 3xx，手动按 `Location` 跟 4 跳，失败重试 1 次；仅 GET 加 `Accept-Encoding: gzip`（Cloudflare 静态 HTML 宿主首页 9s → 2.3s），`/ysapi` POST 带 gzip 反而更慢，不要加。
+- 实现文件：仓库 `ldpc520/omnibox_js` 的 `影视/凡客TV.js`（v1.0.4，`// @indexs: 1`），线上源「凡客TV」id `2138931492137472000`（isActive=1、isSearchable=1、isHomeNav=0，remark `fktv.me`）。
+- 生产实测（2027-01-02，实例 `ibox.ldpc.eu.cc:9528`）：home 7 分类 / 138 条（首页较重，首次经实例反代会话曾遇 Lucky 504，重试成功）；category（电影 2026 国语 人气 p2）32 条、pagecount=4、total=112；search「甄嬛传」total=1（《后宫·甄嬛传》）；detail 2 线路各 76 集；play 返回直链 m3u8，m3u8 与首分片均 200。
+
+## 14. 案例附录：bzzdyy.com 西瓜影院（MacCMS 开放接口 + 站内令牌经第三方解析 + 仅留站内线路）
+
+- 站点：MacCMS v10 自定义模板（`stui-*`，主题 jiandan）。**数据层直接用开放采集接口** `/api.php/provide/vod/`：`ac=list|detail`、`pg`、`wd`、`ids` 均可用（`ac=detail&ids=` 支持逗号多 id）；`class` 字段一次列全站 47 个分类；`t=` / `type=` / `limit=` 参数被忽略。搜索 `ac=detail&wd=<kw>` 可用且带 `total` / `pagecount` / `limit`，每页 20 条。
+- 分类：走站内 HTML `/index.php/vod/show/id/{typeId}/page/{n}.html`（12 条/页）；排序 `/index.php/vod/show/by/{time|hits|score}/id/{typeId}/page/{n}.html`。分页总数取「共检索到“N”条结果」与 `<li class="active num"><a>1/2335</a>` 的分子/分母。先抽页面里的 `href="/index.php/vod/detail/id/(\d+)\.html"`（最多 12 个），再 `ac=detail&ids=id1,id2,...`（600s 缓存）按页面顺序重排；ids 接口失败降级纯 HTML 抽取。
+- **分类精简（47 → 5）**：各分类前 3 页可播条数实测——海外大片 12/12/12、纪录片 12/12/12、连续剧 8/9/8、动漫 7/6/6、电影 2/4/5 可用；综艺 0/1/0、短剧 2/0/0、B站 1/1/1 基本不可播。最终 `CLASS_LIST` 只保留 `20 电影 / 37 连续剧 / 43 动漫 / 60 海外大片 / 66 纪录片`，并在列表层直接过滤无可播线路的条目。代价：电影分类每页 12 条过滤后仅 2~5 条、偶发整页为空，属正常现象。
+- **播放（本站最大坑：`vod_play_url` 里站内线路的值是令牌不是地址）**：`JL-Z` 为长串、`JL-R`（线路名 `JL`）为短串，形如 `第1集$JL-Zx2kfth69...`。解析两步、必须同一次 `play()` 内连续完成：① `GET https://hls.xiguadh.com/?url={token}`（带 `Referer: https://www.bzzdyy.com/`）→ 页面内 `apiToken: "..."`（**一次性有效**）；② 立即 `GET https://hls.xiguadh.com/api/resolve.php?token={apiToken}`（带 `Referer` / `Origin` / `X-Requested-With` / `Accept`）→ `{code:200, url, type}`。换进程或隔几秒再用同一 `apiToken` 返回 `{"code":403,"msg":"链接失效！"}`，所以令牌与 apiToken 都**不能缓存**，`fetchText` 的 `ttl` 必须为 0。
+- **令牌识别 `isTokenPlay(val)`**：长度 6~600；排除以 `http` / `//` 开头；排除含 `/ 空格 " ' < > # ? & $` 的值；只允许 `[A-Za-z0-9_\-=+%.]`。`vod_play_url` 按 `$$$` 拆线路、`#` 拆集、`$` 拆「集名$令牌」，只保留令牌集；无令牌线路的条目整条丢弃不展示。
+- **官方平台外链全部过滤**：`qq / youku / qiyi / bilibili / mgtv` 外链实测不可靠——优酷解析出的 m3u8 仅活约 20 秒（同会话立即拉 200 / 42676 字节，20 秒后 404），其余直接 404；统一只保留站内 JL / JL-Z 令牌线路。
+- **直链形态与 §4.1 判定**：`JL` → `qn-302-cdn-play.samtory.cn/*.mp4`（302 到 `*.qrstuvwxyzab.com:20443`，带 Range 206，约 70~950MB）；`JL-Z` → `lf3-csp-sign.bytetos.com/...`（206，`type:"auto"`）。独立客户端 `okhttp/3.15`、无 Referer、带 `Range: bytes=0-1023` 直拉：JL 302→206 `video/mp4`（`bytes 0-1023/344532331`），JL-Z 206 `video/mp4`（`bytes 0-1023/67429828`）→ **无 IP 绑定，不套 proxy-play**。保留 `BZZDYY_PROXY=1` 开关与 `BZZDYY_PROXY_BASE`；`header` 置 `{}` 避免网页端对直链二次包装。
+- 细节：`vod_douban_score` / `vod_score` 常返回 `"2"`、`"8"` 这类整数字符串 → `toFixed(1)` 归一；`detail` 只用 `ac=detail&ids={id}`；`play` 非法令牌快速失败返回 `{urls: [], flag, header: {}, parse: 0}`。
+- 环境变量：`BZZDYY_HOST`（默认 `https://www.bzzdyy.com`）、`BZZDYY_PARSER`（默认 `https://hls.xiguadh.com`）、`BZZDYY_PROXY=1`、`BZZDYY_PROXY_BASE`、`BZZDYY_CACHE=0`（关闭列表/详情/搜索缓存）。
+- 实现文件：仓库 `ldpc520/omnibox_js` 的 `影视/bzzdyy.js`（v1.0.0，`// @indexs: 1`），线上源「西瓜影院」id `2139249500227637248`（isActive=1、isSearchable=1、isHomeNav=0、isPush=0，remark `bzzdyy.com 采集源 v1.0.0`）。
+- 生产实测（2027-01-02，实例 `8.138.169.14:10006`）：home 冷 14.90s / 热 0.31s，5 分类 / 34 条 / 5 个排序筛选；category 20 p1 2 条 total=28009、37 p1(hits) 6 条 total=15825、43 p2 6 条 total=17091、60 p1 12 条 total=19708、66 p1 12 条 total=1743；search「庆余年」1 条 total=4、「斗罗大陆」2 条 total=89、乱码关键词空列表；detail 160105 重返你的球场 score=7.0（JL 3 集 + JL-Z 3 集）、160226 钓王之王 score=2.0（JL-Z 18 集）、不存在 id 返回 `{list: []}`；play JL-Z 第 1/2/3 集分别 1.98s / 3.41s / 7.09s 返回 bytetos 直链、JL 第 1 集返回 samtory 直链，独立客户端直拉均 206。
